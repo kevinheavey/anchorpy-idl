@@ -14,6 +14,8 @@ use pyo3::{
 };
 
 pub mod idl;
+pub mod idl_compat;
+pub mod spec;
 
 #[pymodule]
 fn anchorpy_idl(py: Python, m: &PyModule) -> PyResult<()> {
