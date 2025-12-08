@@ -1594,6 +1594,7 @@ impl Idl {
         let json: serde_json::Result<serde_json::Value> = serde_json::from_str(raw);
         let json = handle_py_value_err(json)?;
         let version = detect_idl_version(&json);
+        // println!("Version: {:?}", version);
         let convert_str: Result<String, PyErr> = match version {
             IdlVersion::V0 => {
                 let idl = parse_idl_with_compat(raw)
