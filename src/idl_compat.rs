@@ -18,14 +18,14 @@ pub fn detect_idl_version(json: &Value) -> IdlVersion {
     // v0.1 has 'metadata' field with 'spec' inside
     if let Some(metadata) = json.get("metadata") {
         if metadata.get("spec").is_some() {
-            return IdlVersion::V0;
+            return IdlVersion::V1;
         }
     }
 
     // v0.1 has 'address' field at root level
-    //if json.get("address").is_some() {
-    //    return IdlVersion::V01;
-    //}
+    if json.get("address").is_some() {
+       return IdlVersion::V1;
+    }
 
     // v0.0 has 'version' and 'name' at root level without 'metadata'
     if json.get("version").is_some() && json.get("name").is_some() && json.get("metadata").is_none()
