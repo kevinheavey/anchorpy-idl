@@ -1,3 +1,4 @@
+use crate::idl_compat::{detect_idl_version, parse_idl_with_compat, IdlVersion};
 use anchor_lang_idl_spec as anchor_idl;
 use derive_more::{Display, From, Into};
 use pyo3::prelude::*;
@@ -443,6 +444,11 @@ impl IdlConst {
     #[getter]
     pub fn ty(&self) -> IdlType {
         self.0.ty.clone().into()
+    }
+
+    #[getter]
+    pub fn docs(&self) -> Vec<String> {
+        self.0.docs.clone()
     }
 
     #[getter]
@@ -1070,6 +1076,11 @@ impl IdlTypeDef {
     }
 
     #[getter]
+    pub fn repr(&self) -> Option<IdlRepr> {
+        self.0.repr.clone().map(|x| x.into())
+    }
+
+    #[getter]
     pub fn generics(&self) -> Vec<IdlTypeDefGeneric> {
         self.0
             .generics
@@ -1221,8 +1232,9 @@ impl IdlSeedAccount {
         anchor_idl::IdlSeedAccount { account, path }.into()
     }
 
+
     #[getter]
-    pub fn acount(&self) -> Option<String> {
+    pub fn account(&self) -> Option<String> {
         self.0.account.clone()
     }
 
@@ -1302,6 +1314,7 @@ impl IdlPda {
     pub fn program(&self) -> Option<IdlSeed> {
         self.0.program.clone().map(|x| x.into())
     }
+
 }
 
 struct_boilerplate!(IdlPda);
@@ -1590,7 +1603,21 @@ impl Idl {
 
     #[staticmethod]
     pub fn from_json(raw: &str) -> PyResult<Self> {
-        Self::py_from_json(raw)
+        let json: serde_json::Result<serde_json::Value> = serde_json::from_str(raw);
+        let json = handle_py_value_err(json)?;
+        let version = detect_idl_version(&json);
+        // println!("Version: {:?}", version);
+        let convert_str: String = match version {
+            IdlVersion::V0 => {
+                let idl = parse_idl_with_compat(raw)
+                    .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+                serde_json::to_string_pretty(&idl).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string())
+                })?
+            }
+            IdlVersion::V1 => raw.into(),
+        };
+        Self::py_from_json(convert_str.as_str())
     }
 }
 
@@ -1746,13 +1773,8 @@ impl IdlMetadata {
     }
 
     #[getter]
-    pub fn deployments(&self) -> Vec<IdlDeployments> {
-        self.0
-            .deployments
-            .clone()
-            .into_iter()
-            .map(|x| x.into())
-            .collect()
+    pub fn deployments(&self) -> Option<IdlDeployments> {
+        self.0.deployments.clone().map(|x| x.into())
     }
 }
 
