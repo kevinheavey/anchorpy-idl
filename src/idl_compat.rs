@@ -24,7 +24,7 @@ pub fn detect_idl_version(json: &Value) -> IdlVersion {
 
     // v0.1 has 'address' field at root level
     if json.get("address").is_some() {
-       return IdlVersion::V1;
+        return IdlVersion::V1;
     }
 
     // v0.0 has 'version' and 'name' at root level without 'metadata'
@@ -33,21 +33,28 @@ pub fn detect_idl_version(json: &Value) -> IdlVersion {
         return IdlVersion::V0;
     }
 
-    // Check for v0.0 specific account structure (is_mut, is_signer)
-    if let Some(instructions) = json.get("instructions") {
-        if let Some(instruction) = instructions.as_array().and_then(|arr| arr.first()) {
+    fn has_v0_account_fields(account: &Value) -> bool {
+        [
+            "is_mut",
+            "is_signer",
+            "isMut",
+            "isSigner",
+            "is_Mut",
+            "is_Signer",
+        ]
+        .iter()
+        .any(|k| account.get(*k).is_some())
+    }
+
+    // Check for v0.0 specific instruction/account structure (no discriminator, is_mut/is_signer)
+    if let Some(instructions) = json.get("instructions").and_then(|v| v.as_array()) {
+        for instruction in instructions {
             if instruction.get("discriminator").is_none() {
                 return IdlVersion::V0;
             }
-            if let Some(accounts) = instruction.get("accounts") {
-                if let Some(account) = accounts.as_array().and_then(|arr| arr.first()) {
-                    if account.get("is_mut").is_some()
-                        || account.get("is_signer").is_some() | account.get("is_Mut").is_some()
-                        || account.get("is_Signer").is_some() | account.get("isMut").is_some()
-                        || account.get("isSigner").is_some()
-                    {
-                        return IdlVersion::V0;
-                    }
+            if let Some(accounts) = instruction.get("accounts").and_then(|v| v.as_array()) {
+                if accounts.iter().any(has_v0_account_fields) {
+                    return IdlVersion::V0;
                 }
             }
         }
@@ -189,7 +196,12 @@ impl From<idl_v0::IdlTypeDefinition> for t::IdlTypeDef {
             docs: value.docs.unwrap_or_default(),
             serialization: Default::default(),
             repr: Default::default(),
-            generics: Default::default(),
+            generics: value
+                .generics
+                .unwrap_or_default()
+                .into_iter()
+                .map(|name| t::IdlTypeDefGeneric::Type { name })
+                .collect(),
             ty: value.ty.into(),
         }
     }
@@ -345,9 +357,133 @@ impl TryFrom<idl_v0::IdlSeed> for t::IdlSeed {
             }),
             idl_v0::IdlSeed::Arg(seed) => Self::Arg(t::IdlSeedArg { path: seed.path }),
             idl_v0::IdlSeed::Const(seed) => Self::Const(t::IdlSeedConst {
-                value: match seed.ty {
-                    idl_v0::IdlType::String => seed.value.to_string().as_bytes().into(),
-                    _ => return Err(anyhow!("Const seed conversion not supported")),
+                value: {
+                    let as_u128 = |v: &Value| -> Option<u128> {
+                        v.as_u64()
+                            .map(|x| x as u128)
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u128>().ok()))
+                    };
+                    let as_i128 = |v: &Value| -> Option<i128> {
+                        v.as_i64()
+                            .map(|x| x as i128)
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<i128>().ok()))
+                    };
+
+                    match seed.ty {
+                        idl_v0::IdlType::String => {
+                            if let Some(s) = seed.value.as_str() {
+                                s.as_bytes().to_vec()
+                            } else {
+                                seed.value.to_string().into_bytes()
+                            }
+                        }
+                        idl_v0::IdlType::PublicKey => {
+                            let s = seed
+                                .value
+                                .as_str()
+                                .ok_or_else(|| anyhow!("Pubkey const seed must be a string"))?;
+                            let bytes = bs58::decode(s)
+                                .into_vec()
+                                .map_err(|e| anyhow!("Invalid pubkey const seed: {e}"))?;
+                            if bytes.len() != 32 {
+                                return Err(anyhow!(
+                                    "Pubkey const seed must decode to 32 bytes, got {}",
+                                    bytes.len()
+                                ));
+                            }
+                            bytes
+                        }
+                        idl_v0::IdlType::Bytes => {
+                            let arr = seed
+                                .value
+                                .as_array()
+                                .ok_or_else(|| anyhow!("Bytes const seed must be an array"))?;
+                            arr.iter()
+                                .map(|v| {
+                                    v.as_u64()
+                                        .and_then(|n| u8::try_from(n).ok())
+                                        .ok_or_else(|| anyhow!("Invalid byte value in seed"))
+                                })
+                                .collect::<Result<Vec<u8>>>()?
+                        }
+                        idl_v0::IdlType::Array(inner, _) | idl_v0::IdlType::GenericLenArray(inner, _) => {
+                            match *inner {
+                                idl_v0::IdlType::U8 | idl_v0::IdlType::I8 => {
+                                    let arr = seed
+                                        .value
+                                        .as_array()
+                                        .ok_or_else(|| anyhow!("Array const seed must be an array"))?;
+                                    arr.iter()
+                                        .map(|v| {
+                                            v.as_u64()
+                                                .and_then(|n| u8::try_from(n).ok())
+                                                .ok_or_else(|| anyhow!("Invalid byte value in seed"))
+                                        })
+                                        .collect::<Result<Vec<u8>>>()?
+                                }
+                                _ => return Err(anyhow!("Const array seed conversion not supported")),
+                            }
+                        }
+                        idl_v0::IdlType::U8 => vec![as_u128(&seed.value)
+                            .ok_or_else(|| anyhow!("U8 const seed must be numeric"))?
+                            .try_into()
+                            .map_err(|_| anyhow!("U8 const seed out of range"))?],
+                        idl_v0::IdlType::I8 => vec![as_i128(&seed.value)
+                            .ok_or_else(|| anyhow!("I8 const seed must be numeric"))?
+                            .try_into()
+                            .map_err(|_| anyhow!("I8 const seed out of range"))?],
+                        idl_v0::IdlType::U16 => u16::try_from(
+                            as_u128(&seed.value)
+                                .ok_or_else(|| anyhow!("U16 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("U16 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::I16 => i16::try_from(
+                            as_i128(&seed.value)
+                                .ok_or_else(|| anyhow!("I16 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("I16 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::U32 => u32::try_from(
+                            as_u128(&seed.value)
+                                .ok_or_else(|| anyhow!("U32 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("U32 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::I32 => i32::try_from(
+                            as_i128(&seed.value)
+                                .ok_or_else(|| anyhow!("I32 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("I32 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::U64 => u64::try_from(
+                            as_u128(&seed.value)
+                                .ok_or_else(|| anyhow!("U64 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("U64 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::I64 => i64::try_from(
+                            as_i128(&seed.value)
+                                .ok_or_else(|| anyhow!("I64 const seed must be numeric"))?,
+                        )
+                        .map_err(|_| anyhow!("I64 const seed out of range"))?
+                        .to_le_bytes()
+                        .to_vec(),
+                        idl_v0::IdlType::U128 => (as_u128(&seed.value)
+                            .ok_or_else(|| anyhow!("U128 const seed must be numeric"))?)
+                            .to_le_bytes()
+                            .to_vec(),
+                        idl_v0::IdlType::I128 => (as_i128(&seed.value)
+                            .ok_or_else(|| anyhow!("I128 const seed must be numeric"))?)
+                            .to_le_bytes()
+                            .to_vec(),
+                        _ => return Err(anyhow!("Const seed conversion not supported")),
+                    }
                 },
             }),
         };
@@ -361,9 +497,9 @@ pub fn parse_idl_with_compat(json_str: &str) -> Result<IdlV01, Box<dyn std::erro
 
     match version {
         IdlVersion::V0 => {
-            let value: idl_v0::Idl = serde_json::from_str(json_str).unwrap();
-            let obj = IdlV01::try_from(value);
-            Ok(obj.unwrap())
+            let value: idl_v0::Idl = serde_json::from_str(json_str)?;
+            let obj = IdlV01::try_from(value)?;
+            Ok(obj)
         }
         IdlVersion::V1 => {
             let idl_v01: IdlV01 = serde_json::from_value(json)?;
@@ -374,12 +510,14 @@ pub fn parse_idl_with_compat(json_str: &str) -> Result<IdlV01, Box<dyn std::erro
 #[pyfunction]
 pub fn convert_idl(json_str: &str) -> PyResult<String> {
     let idl = parse_idl_with_compat(json_str)
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()));
-    Ok(serde_json::to_string_pretty(&idl.unwrap()).unwrap())
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+    serde_json::to_string_pretty(&idl)
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
 }
 #[pyfunction]
 pub fn detect_idl(json_str: &str) -> PyResult<i32> {
-    let json: Value = serde_json::from_str(json_str).unwrap();
+    let json: Value = serde_json::from_str(json_str)
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
     let version = detect_idl_version(&json);
     Ok(version as i32)
 }
